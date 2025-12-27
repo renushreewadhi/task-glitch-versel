@@ -1,0 +1,187 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { DerivedTask, Metrics, Task } from '@/types';
+import {
+  computeAverageROI,
+  computePerformanceGrade,
+  computeRevenuePerHour,
+  computeTimeEfficiency,
+  computeTotalRevenue,
+  withDerived,
+  sortTasks as sortDerived,
+} from '@/utils/logic';
+import { generateSalesTasks } from '@/utils/seed';
+
+interface UseTasksState {
+  tasks: Task[];
+  loading: boolean;
+  error: string | null;
+  derivedSorted: DerivedTask[];
+  metrics: Metrics;
+
+  // 🔥 BUG 2 states
+  lastDeleted: Task | null;
+  undoOpen: boolean;
+
+  addTask: (task: Omit<Task, 'id'> & { id?: string }) => void;
+  updateTask: (id: string, patch: Partial<Task>) => void;
+  deleteTask: (id: string) => void;
+  undoDelete: () => void;
+  clearUndo: () => void;
+}
+
+const INITIAL_METRICS: Metrics = {
+  totalRevenue: 0,
+  totalTimeTaken: 0,
+  timeEfficiencyPct: 0,
+  revenuePerHour: 0,
+  averageROI: 0,
+  performanceGrade: 'Needs Improvement',
+};
+
+export function useTasks(): UseTasksState {
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // 🔥 BUG 2 FIX
+  const [lastDeleted, setLastDeleted] = useState<Task | null>(null);
+  const [undoOpen, setUndoOpen] = useState(false);
+
+  function normalizeTasks(input: any[]): Task[] {
+    const now = Date.now();
+    return (Array.isArray(input) ? input : []).map((t, idx) => {
+      const created = t.createdAt
+        ? new Date(t.createdAt)
+        : new Date(now - (idx + 1) * 24 * 3600 * 1000);
+
+      const completed =
+        t.completedAt ||
+        (t.status === 'Done'
+          ? new Date(created.getTime() + 24 * 3600 * 1000).toISOString()
+          : undefined);
+
+      return {
+        id: t.id ?? crypto.randomUUID(),
+        title: t.title ?? 'Untitled Task',
+        revenue: Number.isFinite(Number(t.revenue)) ? Number(t.revenue) : 0,
+        timeTaken: Number(t.timeTaken) > 0 ? Number(t.timeTaken) : 1,
+        priority: t.priority ?? 'Medium',
+        status: t.status ?? 'Todo',
+        notes: t.notes ?? '',
+        createdAt: created.toISOString(),
+        completedAt: completed,
+      } as Task;
+    });
+  }
+
+  // ✅ BUG 1 SAFE FETCH
+  useEffect(() => {
+    let isMounted = true;
+
+    async function loadTasks() {
+      try {
+        const res = await fetch('/tasks.json');
+        if (!res.ok) throw new Error(`Failed to load tasks.json (${res.status})`);
+        const data = (await res.json()) as any[];
+        const normalized = normalizeTasks(data);
+        const finalData =
+          normalized.length > 0 ? normalized : generateSalesTasks(50);
+        if (isMounted) setTasks(finalData);
+      } catch (e: any) {
+        if (isMounted) setError(e?.message ?? 'Failed to load tasks');
+      } finally {
+        if (isMounted) setLoading(false);
+      }
+    }
+
+    loadTasks();
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const derivedSorted = useMemo<DerivedTask[]>(() => {
+    return sortDerived(tasks.map(withDerived));
+  }, [tasks]);
+
+  const metrics = useMemo<Metrics>(() => {
+    if (tasks.length === 0) return INITIAL_METRICS;
+    const totalRevenue = computeTotalRevenue(tasks);
+    const totalTimeTaken = tasks.reduce((s, t) => s + t.timeTaken, 0);
+    const timeEfficiencyPct = computeTimeEfficiency(tasks);
+    const revenuePerHour = computeRevenuePerHour(tasks);
+    const averageROI = computeAverageROI(tasks);
+    const performanceGrade = computePerformanceGrade(averageROI);
+    return {
+      totalRevenue,
+      totalTimeTaken,
+      timeEfficiencyPct,
+      revenuePerHour,
+      averageROI,
+      performanceGrade,
+    };
+  }, [tasks]);
+
+  const addTask = useCallback((task: Omit<Task, 'id'> & { id?: string }) => {
+    setTasks(prev => {
+      const id = task.id ?? crypto.randomUUID();
+      const timeTaken = task.timeTaken <= 0 ? 1 : task.timeTaken;
+      const createdAt = new Date().toISOString();
+      const completedAt = task.status === 'Done' ? createdAt : undefined;
+      return [...prev, { ...task, id, timeTaken, createdAt, completedAt }];
+    });
+  }, []);
+
+  const updateTask = useCallback((id: string, patch: Partial<Task>) => {
+    setTasks(prev =>
+      prev.map(t => {
+        if (t.id !== id) return t;
+        const updated = { ...t, ...patch };
+        if (t.status !== 'Done' && updated.status === 'Done') {
+          updated.completedAt = new Date().toISOString();
+        }
+        if (updated.timeTaken <= 0) updated.timeTaken = 1;
+        return updated;
+      })
+    );
+  }, []);
+
+  // 🔥 BUG 2 FIX — delete activates undo window
+  const deleteTask = useCallback((id: string) => {
+    setTasks(prev => {
+      const target = prev.find(t => t.id === id) || null;
+      setLastDeleted(target);
+      setUndoOpen(true);
+      return prev.filter(t => t.id !== id);
+    });
+  }, []);
+
+  // 🔥 BUG 2 FIX — undo only while snackbar active
+  const undoDelete = useCallback(() => {
+    if (!lastDeleted || !undoOpen) return;
+    setTasks(prev => [...prev, lastDeleted]);
+    setLastDeleted(null);
+    setUndoOpen(false);
+  }, [lastDeleted, undoOpen]);
+
+  // 🔥 BUG 2 FIX — snackbar close cleanup
+  const clearUndo = useCallback(() => {
+    setLastDeleted(null);
+    setUndoOpen(false);
+  }, []);
+
+  return {
+    tasks,
+    loading,
+    error,
+    derivedSorted,
+    metrics,
+    lastDeleted,
+    undoOpen,
+    addTask,
+    updateTask,
+    deleteTask,
+    undoDelete,
+    clearUndo,
+  };
+}
